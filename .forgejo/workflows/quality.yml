@@ -1,0 +1,75 @@
+name: Quality
+# Format, lint, compilation de l'exe Windows (mingw, comme depuis WSL) et tests.
+# L'appli ne compile que pour Windows : les tests tournent avec Wine, avec le vrai
+# Pdfium. Ce que Wine ne montre pas (fenêtre, impression) se regarde en local.
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  checks:
+    runs-on: docker
+    env:
+      # Même version que sur le poste ; rustup-init figé et vérifié, pas de curl | sh
+      RUST_TOOLCHAIN: 1.100.1
+      RUSTUP_VERSION: 1.28.2
+      RUSTUP_SHA256: 20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER: /usr/lib/wine/wine64
+      WINEDEBUG: '-all'
+      WINEPATH: 'Z:\tmp\wine-dll'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust, mingw et Wine
+        run: |
+          set -eux
+          apt-get update
+          apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine64
+          curl -fsSLo /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
+          echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
+            --component rustfmt,clippy --target x86_64-pc-windows-gnu
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Pdfium
+        run: scripts/fetch_pdfium.sh
+
+      - name: Format
+        run: cargo fmt --check
+
+      # Cible par défaut = x86_64-pc-windows-gnu (.cargo/config.toml)
+      - name: Clippy (Windows)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build (Windows)
+        run: cargo build --locked
+
+      # Le Wine des runners n'a pas bcryptprimitives.dll, dont Rust a besoin
+      - name: Remplaçant de bcryptprimitives.dll
+        run: |
+          mkdir -p /tmp/wine-dll
+          x86_64-w64-mingw32-gcc -shared -O2 -o /tmp/wine-dll/bcryptprimitives.dll tests/wine/bcryptprimitives.c -ladvapi32
+
+      - name: Tests (Wine)
+        run: cargo test --locked
+
+  notify-failure:
+    needs: [checks]
+    if: ${{ failure() }}
+    runs-on: docker
+    steps:
+      - name: Ping Discord
+        # Tout passe par env: (pas d'interpolation dans run) contre l'injection
+        # shell (règle semgrep yaml.github-actions.security.run-shell-injection).
+        env:
+          REPO: ${{ github.repository }}
+          REF: ${{ github.head_ref || github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: |
+          payload=$(printf '{"username":"Forgejo CI","embeds":[{"title":"❌ Quality en échec","url":"%s","color":15158332,"fields":[{"name":"Repo","value":"%s","inline":true},{"name":"Branche","value":"%s","inline":true},{"name":"Auteur","value":"%s","inline":true}]}]}' "$RUN_URL" "$REPO" "$REF" "$ACTOR")
+          curl -sf -H "Content-Type: application/json" -d "$payload" "$DISCORD_WEBHOOK"

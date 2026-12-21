@@ -1,0 +1,74 @@
+name: Security
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  secrets:
+    runs-on: docker
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: gitleaks detect --no-banner --redact
+
+  sca:
+    runs-on: docker
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan filesystem for vulnerable deps
+        # --db-repository : mirror AWS public, plus fiable que mirror.gcr.io / ghcr.io
+        run: trivy fs --db-repository public.ecr.aws/aquasecurity/trivy-db:2 --severity HIGH,CRITICAL --exit-code 1 --no-progress .
+
+  sast:
+    runs-on: docker
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run semgrep
+        run: |
+          semgrep scan \
+            --config=p/rust \
+            --config=p/security-audit \
+            --config=p/owasp-top-ten \
+            --exclude-rule=yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag \
+            --exclude-rule=yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell \
+            --error \
+            --severity=ERROR \
+            --exclude=target
+
+  trivyignore-review:
+    runs-on: docker
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verifier les dates de revue trivyignore
+        run: |
+          today=$(date +%Y-%m-%d)
+          overdue=0
+          while IFS= read -r file; do
+            while IFS= read -r line; do
+              next="${line#next review: }"
+              if [[ "$next" < "$today" ]]; then
+                echo "::error file=$file::review overdue: $next (today=$today)"
+                overdue=1
+              fi
+            done < <(grep -oE 'next review: [0-9]{4}-[0-9]{2}-[0-9]{2}' "$file" || true)
+          done < <(find . -name .trivyignore -not -path '*/node_modules/*')
+          [ $overdue -eq 0 ]
+
+  notify-failure:
+    needs: [secrets, sca, sast, trivyignore-review]
+    if: ${{ failure() }}
+    runs-on: docker
+    steps:
+      - name: Ping Discord
+        env:
+          REPO: ${{ github.repository }}
+          REF: ${{ github.head_ref || github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: |
+          payload=$(printf '{"username":"Forgejo CI","embeds":[{"title":"❌ Security en échec","url":"%s","color":15158332,"fields":[{"name":"Repo","value":"%s","inline":true},{"name":"Branche","value":"%s","inline":true},{"name":"Auteur","value":"%s","inline":true}]}]}' "$RUN_URL" "$REPO" "$REF" "$ACTOR")
+          curl -sf -H "Content-Type: application/json" -d "$payload" "$DISCORD_WEBHOOK"

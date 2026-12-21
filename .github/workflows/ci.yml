@@ -1,0 +1,35 @@
+name: CI
+# Format, lint, build and tests. The app only builds for Windows (mingw): the tests run
+# under Wine, with the real Pdfium. The window and printing are checked by hand.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER: /usr/lib/wine/wine64
+      WINEDEBUG: "-all"
+      WINEPATH: 'Z:\tmp\wine-dll'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust, mingw and Wine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine64
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy --target x86_64-pc-windows-gnu
+          rustup default 1.100.1
+      - run: scripts/fetch_pdfium.sh
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # Wine may lack this DLL, which Rust needs (see tests/wine)
+      - run: |
+          mkdir -p /tmp/wine-dll
+          x86_64-w64-mingw32-gcc -shared -O2 -o /tmp/wine-dll/bcryptprimitives.dll tests/wine/bcryptprimitives.c -ladvapi32
+      - run: cargo test --locked

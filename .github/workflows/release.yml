@@ -1,0 +1,42 @@
+name: Release
+# A tag v* runs the checks, builds rustyPDF and publishes it in a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: checks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is the version of Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Rust and mingw
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+          rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-gnu
+          rustup default 1.100.1
+      - run: scripts/fetch_pdfium.sh
+      - run: cargo build --locked --release
+      - name: Package
+        run: |
+          mkdir -p dist/rustypdf
+          cp target/x86_64-pc-windows-gnu/release/rustypdf.exe vendor/pdfium/bin/pdfium.dll LICENSE dist/rustypdf/
+          python3 scripts/third_party.py > dist/rustypdf/THIRD-PARTY-LICENSES.txt
+          cd dist
+          zip -r rustypdf-windows-x64.zip rustypdf
+          sha256sum rustypdf-windows-x64.zip > rustypdf-windows-x64.zip.sha256
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/rustypdf-windows-x64.zip dist/rustypdf-windows-x64.zip.sha256 --title "$GITHUB_REF_NAME" --generate-notes

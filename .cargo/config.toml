@@ -1,0 +1,7 @@
+[build]
+target = "x86_64-pc-windows-gnu"
+
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+# An exe that stands alone, without libwinpthread-1.dll
+rustflags = ["-C", "target-feature=+crt-static"]

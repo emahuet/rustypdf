@@ -1,0 +1,26 @@
+[package]
+name = "rustypdf"
+version = "0.1.0"
+edition = "2024"
+description = "A PDF reader for Windows with tabs, and nothing else"
+license = "MIT"
+repository = "https://github.com/emahuet/rustypdf"
+publish = false
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "persistence", "clipboard"] }
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+pdfium-render = "0.9"
+raw-window-handle = "0.6"
+rfd = "0.18"
+serde = { version = "1.0.230", features = ["derive"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_Xps", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[build-dependencies]
+embed-resource = "3"
