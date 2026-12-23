@@ -2,6 +2,8 @@
 //! half a minute, and the window must not wait for it.
 
 use std::collections::HashMap;
+use std::io::{self, Read};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -10,20 +12,54 @@ use std::time::{Duration, Instant};
 use crate::engine::DocId;
 use crate::folder;
 use crate::lang::trf;
+use crate::watch::Stamp;
 
 pub enum Answer {
     /// The recent documents that are still there. Not `over`: some drives have not answered yet.
     Recent { found: Vec<PathBuf>, over: bool },
     /// A document to open.
     File { doc: DocId, found: Result<Found, String> },
+    /// The version of an open document now on disk; None when it is gone. `written`: another
+    /// program holds it to write in it.
+    Seen { doc: DocId, stamp: Option<Stamp>, written: bool },
     /// "Open the folder" found neither the file nor its folder.
     NoFolder,
 }
 
-/// A file that can be read: its size, and its real path (links and drive letters followed).
+/// A file that can be read: its version (with its size), and its real path (links and drive letters followed).
 pub struct Found {
-    pub size: u64,
+    pub stamp: Stamp,
     pub real: Option<PathBuf>,
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// Bigger files are not held in memory.
+const HELD: u64 = 200 << 20;
+
+/// The whole file, for the version on screen to stay whole when the file is written over. None
+/// for a very big one: the engine reads it on disk as it goes.
+pub fn bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > HELD {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(size as usize);
+    file.take(HELD).read_to_end(&mut out)?;
+    Ok(Some(out))
+}
+
+/// Whether another program holds the file open to write in it: Windows then refuses to open it for
+/// a reader that does not share the writing.
+fn being_written(path: &Path) -> bool {
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_DELETE: u32 = 4;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(path)
+        .is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
 }
 
 pub struct Disk {
@@ -56,9 +92,20 @@ impl Disk {
         self.ask(move || {
             let found = std::fs::File::open(&path)
                 .and_then(|f| f.metadata())
-                .map(|m| Found { size: m.len(), real: path.canonicalize().ok() })
+                .and_then(|m| Ok(Found { stamp: Stamp::of(&m), real: path.canonicalize().ok(), bytes: bytes(&path)? }))
                 .map_err(|e| trf!("Cannot read the file: {}", "Lecture impossible : {}", e));
             Some(Answer::File { doc, found })
+        });
+    }
+
+    /// Looks whether the file of an open document has changed. `waiting_for`: the new version
+    /// that has to be whole before it is spoken of.
+    pub fn look(&self, doc: DocId, path: PathBuf, waiting_for: Option<Stamp>) {
+        self.ask(move || {
+            let stamp = Stamp::read(&path);
+            // not at every look: while this lasts, nobody can open the file to write in it
+            let written = stamp.is_some() && stamp == waiting_for && being_written(&path);
+            Some(Answer::Seen { doc, stamp, written })
         });
     }
 
@@ -171,11 +218,50 @@ mod tests {
         let disk = Disk::new(|| {});
         disk.file(3, path.clone());
         match disk.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
-            Answer::File { doc: 3, found: Ok(f) } => assert!(f.size == 5 && f.real == path.canonicalize().ok()),
+            Answer::File { doc: 3, found: Ok(f) } => assert!(f.stamp.size == 5 && f.bytes.as_deref() == Some(b"12345") && f.real == path.canonicalize().ok()),
             _ => panic!("there"),
         }
         disk.file(4, path.with_extension("gone"));
         assert!(matches!(disk.rx.recv_timeout(Duration::from_secs(10)).unwrap(), Answer::File { doc: 4, found: Err(_) }));
+    }
+
+    #[test]
+    fn a_look_tells_a_file_written_again_from_the_one_read() {
+        let path = std::env::temp_dir().join("rustypdf-test-look.pdf");
+        let disk = Disk::new(|| {});
+        let look = || {
+            disk.look(5, path.clone(), None);
+            match disk.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Answer::Seen { doc: 5, stamp, written: false } => stamp,
+                _ => panic!("not a look"),
+            }
+        };
+        std::fs::write(&path, "12345").unwrap();
+        let first = look();
+        assert!(first.is_some() && look() == first);
+        std::fs::write(&path, "1234567").unwrap();
+        let second = look();
+        assert!(second.is_some() && second != first);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(look(), None);
+    }
+
+    #[test]
+    fn a_file_held_by_its_writer_is_seen_as_being_written() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join("rustypdf-test-written.pdf");
+        let mut writer = std::fs::File::create(&path).unwrap();
+        writer.write_all(b"half").unwrap();
+        writer.flush().unwrap();
+        assert!(being_written(&path));
+        drop(writer);
+        assert!(!being_written(&path));
+        // one that only reads is no writer
+        let reader = std::fs::File::open(&path).unwrap();
+        assert!(!being_written(&path));
+        drop(reader);
+        std::fs::remove_file(&path).unwrap();
+        assert!(!being_written(&path));
     }
 
     #[test]

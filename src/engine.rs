@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use pdfium_render::prelude::*;
 
+use crate::disk;
 use crate::facing;
 use crate::lang::{tr, trf};
 use crate::layout::Spread;
@@ -33,9 +34,13 @@ pub struct Job {
 }
 
 pub enum Request {
+    /// Opens `path`, or reads it again when `doc` is already open. If that fails, the engine
+    /// keeps the version it had.
     Open {
         doc: DocId,
         path: PathBuf,
+        /// The file already read, if it was.
+        bytes: Option<Vec<u8>>,
         password: Option<String>,
     },
     Close {
@@ -259,6 +264,13 @@ impl State {
         self.queue.is_empty() && self.texts.is_empty() && self.searches.is_empty() && self.prints.is_empty()
     }
 
+    /// Drops the work waiting for `doc`.
+    fn forget(&mut self, doc: DocId) {
+        self.queue.forget(doc);
+        self.texts.retain(|(d, _)| *d != doc);
+        self.searches.retain(|s| s.doc != doc);
+    }
+
     /// One turn of work: a page on screen, then a slice of each longer job. None of them keeps
     /// the others waiting.
     fn turn(&mut self, out: &Out) {
@@ -358,9 +370,11 @@ fn search_page(document: &PdfDocument<'static>, index: usize, query: &str) -> Ve
 
 fn handle(r: Request, pdfium: &'static Pdfium, st: &mut State, out: &Out) {
     match r {
-        Request::Open { doc, path, password } => out.send(match open(pdfium, &path, password.as_deref()) {
+        Request::Open { doc, path, bytes, password } => out.send(match open(pdfium, &path, bytes, password.as_deref()) {
             Ok((document, pages)) => {
                 let outline = outline(&document);
+                // read again: what was asked about the version before is of no use
+                st.forget(doc);
                 st.docs.insert(doc, Rc::new(document));
                 Reply::Opened { doc, pages, outline }
             }
@@ -369,9 +383,7 @@ fn handle(r: Request, pdfium: &'static Pdfium, st: &mut State, out: &Out) {
         }),
         Request::Close { doc } => {
             st.docs.remove(&doc);
-            st.queue.forget(doc);
-            st.texts.retain(|(d, _)| *d != doc);
-            st.searches.retain(|s| s.doc != doc);
+            st.forget(doc);
         }
         Request::Want { doc, jobs, seen } => st.queue.want(doc, jobs, seen),
         Request::Search { doc, query, round } => {
@@ -486,8 +498,16 @@ enum OpenError {
     Other(String),
 }
 
-fn open(pdfium: &'static Pdfium, path: &Path, password: Option<&str>) -> Result<(PdfDocument<'static>, Vec<[f32; 2]>), OpenError> {
-    let document = pdfium.load_pdf_from_file(path, password).map_err(|e| match e {
+fn open(pdfium: &'static Pdfium, path: &Path, bytes: Option<Vec<u8>>, password: Option<&str>) -> Result<(PdfDocument<'static>, Vec<[f32; 2]>), OpenError> {
+    let bytes = match bytes {
+        Some(b) => Some(b),
+        None => disk::bytes(path).map_err(|e| OpenError::Other(trf!("Cannot read the file: {}", "Lecture impossible : {}", e)))?,
+    };
+    let loaded = match bytes {
+        Some(b) => pdfium.load_pdf_from_byte_vec(b, password),
+        None => pdfium.load_pdf_from_file(path, password),
+    };
+    let document = loaded.map_err(|e| match e {
         PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) => OpenError::Locked,
         PdfiumError::IoError(e) => OpenError::Other(trf!("Cannot read the file: {}", "Lecture impossible : {}", e)),
         e => OpenError::Other(trf!("This file does not open as a PDF ({:?}).", "Ce fichier ne s'ouvre pas comme un PDF ({:?}).", e)),
@@ -610,7 +630,7 @@ mod tests {
 
     fn refuses_a_pdf_without_pages(engine: &Engine) {
         let path = pdf("no-page", &["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[]/Count 0>>"]);
-        engine.send(Request::Open { doc: 30, path, password: None });
+        engine.send(Request::Open { doc: 30, path, bytes: None, password: None });
         assert!(matches!(reply(engine), Reply::Failed { doc: 30, .. }));
     }
 
@@ -624,7 +644,7 @@ mod tests {
                 "<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 500]>>",
             ],
         );
-        engine.send(Request::Open { doc: 31, path, password: None });
+        engine.send(Request::Open { doc: 31, path, bytes: None, password: None });
         let Reply::Opened { pages, .. } = reply(engine) else { panic!("not opened") };
         assert_eq!(pages, vec![[200.0, 300.0], [200.0, 300.0], [400.0, 500.0]]);
         // the damaged one says so, the next one is drawn
@@ -636,7 +656,7 @@ mod tests {
     fn draws_a_very_long_page(engine: &Engine) {
         let path =
             pdf("long", &["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>", "<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 14400]>>"]);
-        engine.send(Request::Open { doc: 32, path, password: None });
+        engine.send(Request::Open { doc: 32, path, bytes: None, password: None });
         let Reply::Opened { pages, .. } = reply(engine) else { panic!("not opened") };
         let size = crate::layout::picture_size(pages[0].map(|v| v * 1.6), 1.0, 16384);
         engine.send(Request::Want { doc: 32, jobs: vec![Job { page: 0, size, thumb: false }], seen: 0 });
@@ -648,7 +668,7 @@ mod tests {
     /// A search in one tab does not stop the one of another tab. Uses the long documents opened above.
     fn searches_two_documents_at_once(engine: &Engine) {
         let path = std::env::temp_dir().join("rustypdf-test-many.pdf");
-        engine.send(Request::Open { doc: 34, path, password: None });
+        engine.send(Request::Open { doc: 34, path, bytes: None, password: None });
         for doc in [33, 34] {
             engine.send(Request::Search { doc, query: "dolor".into(), round: doc });
         }
@@ -677,7 +697,7 @@ mod tests {
                 "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
             ],
         );
-        engine.send(Request::Open { doc: 33, path, password: None });
+        engine.send(Request::Open { doc: 33, path, bytes: None, password: None });
         assert!(matches!(reply(engine), Reply::Opened { .. }));
         for page in 0..PAGES {
             engine.send(Request::Text { doc: 33, page });
@@ -706,6 +726,29 @@ mod tests {
         draws_a_very_long_page(&engine);
         draws_while_a_whole_document_is_read(&engine);
         searches_two_documents_at_once(&engine);
+        reads_a_file_again(&engine);
+    }
+
+    /// The same tab, on a file written again under it.
+    fn reads_a_file_again(engine: &Engine) {
+        const PAGE: &str = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 300]>>";
+        let one = ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>", PAGE];
+        let two = ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>", PAGE, PAGE];
+        let open = |path: &Path| {
+            engine.send(Request::Open { doc: 60, path: path.into(), bytes: None, password: None });
+            reply(engine)
+        };
+        let path = pdf("again", &one);
+        assert!(matches!(open(&path), Reply::Opened { pages, .. } if pages.len() == 1));
+        // the file is open, and can still be written over
+        assert_eq!(pdf("again", &two), path);
+        assert!(matches!(open(&path), Reply::Opened { pages, .. } if pages.len() == 2));
+        // the next version is broken, written over the same file: the one before is still drawn whole
+        std::fs::write(&path, "%PDF-1.4 cut short").unwrap();
+        assert!(matches!(open(&path), Reply::Failed { doc: 60, .. }));
+        engine.send(Request::Want { doc: 60, jobs: vec![job(1)], seen: 0 });
+        assert!(matches!(reply(engine), Reply::Rendered { doc: 60, picture: Some(_), .. }));
+        engine.send(Request::Close { doc: 60 });
     }
 
     /// The password has accents: UTF-8 in recent files (AES-256), Latin-1 in older ones (RC4).
@@ -716,7 +759,7 @@ mod tests {
             let pdf = std::env::temp_dir().join(format!("rustypdf-test-protege-{name}.pdf"));
             std::fs::write(&pdf, bytes).unwrap();
             for (password, opens) in [(None, false), (Some("ete"), false), (Some("été 2026"), true)] {
-                engine.send(Request::Open { doc, path: pdf.clone(), password: password.map(Into::into) });
+                engine.send(Request::Open { doc, path: pdf.clone(), bytes: None, password: password.map(Into::into) });
                 match engine.rx.recv_timeout(Duration::from_secs(20)).expect("the engine does not answer") {
                     Reply::Locked { doc: d } => assert!(d == doc && !opens, "{name} {password:?}"),
                     Reply::Opened { doc: d, pages, .. } => assert!(d == doc && opens && pages.len() == 2, "{name} {password:?}"),
@@ -731,7 +774,7 @@ mod tests {
     fn finds_words(engine: &Engine) {
         let pdf = std::env::temp_dir().join("rustypdf-test-deux-pages.pdf");
         std::fs::write(&pdf, include_bytes!("../tests/fixtures/deux-pages.pdf")).unwrap();
-        engine.send(Request::Open { doc: 1, path: pdf, password: None });
+        engine.send(Request::Open { doc: 1, path: pdf, bytes: None, password: None });
         engine.send(Request::Text { doc: 1, page: 0 });
         engine.send(Request::Text { doc: 1, page: 1 });
         let mut links_two = None;

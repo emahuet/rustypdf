@@ -41,6 +41,7 @@ To remove it, run `rustypdf.exe --unregister`, then delete its folder, `%LOCALAP
 | Ctrl+Tab, Ctrl+Shift+Tab | next, previous tab |
 | Ctrl+F, then Enter or F3 | search, next result (with Shift: previous) |
 | Ctrl+P | print |
+| F5 | reload the PDF (rustyPDF also asks when the file has changed) |
 | Ctrl+wheel, Ctrl++ and Ctrl+- | zoom |
 | Ctrl+0 | actual size |
 | Left, Right | previous, next page |

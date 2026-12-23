@@ -41,6 +41,7 @@ Pour le retirer, lance `rustypdf.exe --unregister`, puis supprime son dossier, `
 | Ctrl+Tab, Ctrl+Maj+Tab | onglet suivant, précédent |
 | Ctrl+F, puis Entrée ou F3 | chercher, résultat suivant (avec Maj : précédent) |
 | Ctrl+P | imprimer |
+| F5 | recharger le PDF (rustyPDF le propose aussi quand le fichier a changé) |
 | Ctrl+molette, Ctrl++ et Ctrl+- | zoomer |
 | Ctrl+0 | taille réelle |
 | Gauche, Droite | page précédente, suivante |

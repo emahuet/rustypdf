@@ -22,6 +22,8 @@ pub enum Icon {
     FitPage,
     /// A turning arrow, clockwise.
     Rotate,
+    /// The arrow of a browser's refresh button.
+    Reload,
     TwoPages,
     Lock,
     Copy,
@@ -45,6 +47,7 @@ fn glyph(icon: &Icon) -> Option<char> {
         Icon::Restore => '\u{E923}',
         Icon::Close => '\u{E8BB}',
         Icon::Rotate => '\u{E7AD}',
+        Icon::Reload => '\u{E72C}',
         Icon::Lock => '\u{E72E}',
         _ => return None,
     })
@@ -158,7 +161,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, size: f32, color: Color32) {
             p.rect_stroke(Rect::from_min_max(at(-0.7, -0.1), at(0.7, 0.9)), 2.0, s, egui::StrokeKind::Middle);
             line(p, &[at(-0.4, -0.1), at(-0.4, -0.6), at(-0.2, -0.9), at(0.2, -0.9), at(0.4, -0.6), at(0.4, -0.1)], s);
         }
-        Icon::Rotate => {
+        Icon::Rotate | Icon::Reload => {
             // three quarters of a circle from the top, going clockwise, with its arrow head
             let r = 0.7;
             let pts: Vec<Pos2> = (0..=24)

@@ -32,6 +32,7 @@ use crate::search::{self, Hit};
 use crate::select::{self, PageText, Pos, Selection};
 use crate::tabbar;
 use crate::theme::{self, Palette};
+use crate::watch::Watch;
 
 const TITLE_H: f32 = 40.0;
 const TOOLBAR_H: f32 = 44.0;
@@ -45,6 +46,11 @@ const PANE_GAP: f32 = 8.0;
 const PANE_HEAD: f32 = 30.0;
 /// How often the recent documents are looked for on disk again.
 const RECENT_AGAIN: Duration = Duration::from_secs(5);
+/// How often the files on screen are looked at, and once one of them has moved.
+const LOOK_AGAIN: Duration = Duration::from_secs(2);
+const LOOK_CLOSER: Duration = Duration::from_millis(1500);
+/// The band that says a file has changed.
+const NOTICE_H: f32 = 40.0;
 /// Recent documents shown at most.
 const RECENT_SHOWN: usize = 10;
 
@@ -72,6 +78,8 @@ pub struct Options {
     pub down: u32,
     /// Typed in the password field, then Enter (for tests).
     pub password: Option<String>,
+    /// Time to wait before the clicks and the screenshot (for tests).
+    pub wait: Duration,
     /// Where the reading positions are kept; None: not kept.
     pub positions: Option<PathBuf>,
 }
@@ -110,6 +118,8 @@ struct Password {
     /// One was already sent, and refused if the document is still locked.
     sent: bool,
     focus: bool,
+    /// To try once the file has been read again.
+    to_try: Option<String>,
 }
 
 /// The search bar of a tab and what it found.
@@ -123,6 +133,8 @@ struct Find {
     current: Option<usize>,
     /// The page being read when the search started: the first match shown is from there on.
     from_page: usize,
+    /// The document has just been read again: the first match does not move the page.
+    still: bool,
     focus: bool,
 }
 
@@ -148,6 +160,14 @@ struct Tab {
     pending_page: Option<usize>,
     /// Where the document was left last time, applied once its zoom is known.
     pending_anchor: Option<(usize, f32)>,
+    /// Whether the file has changed since it was read.
+    watch: Watch,
+    /// The file is being read again; the version before stays on screen meanwhile.
+    reloading: bool,
+    /// A version of it has been on screen.
+    opened: bool,
+    /// Where to come back once it is read.
+    reload_at: Option<(usize, f32)>,
     /// Quarter turns clockwise the pages are shown with (the file is left as it is).
     rot: u8,
     spread: Spread,
@@ -212,6 +232,10 @@ impl Tab {
             jump: None,
             pending_page: None,
             pending_anchor: None,
+            watch: Watch::default(),
+            reloading: false,
+            opened: false,
+            reload_at: None,
             rot: 0,
             spread: Spread::Single,
             paired: None,
@@ -252,6 +276,59 @@ impl Tab {
         self.shown = pages.iter().map(|&s| layout::turn_size(self.rot, s)).collect();
         self.state = DocState::Ready(pages);
         self.jump = Some(0.0);
+    }
+
+    /// The page being read and how far down it is.
+    fn place(&self) -> Option<(usize, f32)> {
+        (self.page_count() > 0 && self.zoom > 0.0).then(|| self.layout().anchor(self.scroll_y + layout::MARGIN))
+    }
+
+    /// It needs its password. Read again: its place is kept for once the password is there.
+    fn locked(&mut self) {
+        if std::mem::take(&mut self.reloading) {
+            self.reload_at = self.reload_at.or(self.place());
+        }
+        self.state = DocState::Locked;
+        self.password.focus = true;
+    }
+
+    /// The file has been read again: the new pages take the place of the old ones, and the reader
+    /// stays where they were (on the last page if the document is now shorter).
+    fn refreshed(&mut self, pages: Vec<[f32; 2]>, outline: Vec<Entry>) {
+        let last = pages.len().saturating_sub(1);
+        self.reload_at = self.reload_at.or(self.place()).map(|(p, f)| if p <= last { (p, f) } else { (last, 0.0) });
+        self.current = self.current.min(last);
+        self.ready(pages);
+        // all that came from the version before
+        self.pages.clear();
+        self.thumbs.clear();
+        self.wanted.clear();
+        self.thumb_jobs.clear();
+        self.blank.clear();
+        self.texts.clear();
+        self.texts_asked.clear();
+        self.links.clear();
+        (self.sel, self.copy_pending) = (None, None);
+        self.find.hits.clear();
+        (self.find.current, self.find.done, self.find.still, self.find.from_page) = (None, false, true, self.current);
+        // the chapters folded by the reader stay so, unless there are others now
+        if outline.len() != self.outline.len() {
+            self.folded = outline::first_folded(&outline);
+        }
+        if outline.is_empty() {
+            self.side = Side::Pages;
+        }
+        self.outline = outline;
+        (self.outline_cur, self.outline_pick, self.outline_follow) = (None, None, true);
+    }
+
+    /// The search has its first match: shows it, unless the page has to stay where it is.
+    fn first_hit(&mut self, i: usize) {
+        if self.find.still {
+            self.find.current = Some(i);
+        } else {
+            self.show_hit(i);
+        }
     }
 
     /// Turns the pages a quarter clockwise (or back), staying on the same page.
@@ -446,6 +523,7 @@ pub struct RustyPdf {
     right: bool,
     down: u32,
     drag_step: u32,
+    wait: Duration,
     test_password: Option<String>,
     /// The side panel has the arrows: the last click was in it.
     side_focus: bool,
@@ -453,6 +531,8 @@ pub struct RustyPdf {
     positions: Positions,
     positions_file: Option<PathBuf>,
     disk: Disk,
+    /// When the files on screen were last looked at.
+    looked: Option<Instant>,
     /// The recent documents found on disk, and when they were asked for.
     recent_found: Vec<PathBuf>,
     recent_asked: Option<Instant>,
@@ -521,12 +601,14 @@ impl RustyPdf {
             right: opts.right,
             down: opts.down,
             drag_step: 0,
+            wait: opts.wait,
             test_password: opts.password,
             side_focus: false,
             side_rect: None,
             positions,
             positions_file,
             disk: Disk::new(move || ctx.request_repaint()),
+            looked: None,
             recent_found: Vec::new(),
             recent_asked: None,
             recent_waiting: false,
@@ -614,6 +696,7 @@ impl RustyPdf {
             let t_id = t.id;
             self.panes.activate(a.id, t_id);
             self.active = i;
+            self.looked = None;
             forget_hidden_copies(&mut self.tabs, [Some(t_id), self.panes.other]);
         }
     }
@@ -623,6 +706,48 @@ impl RustyPdf {
         let (Some(a), Some(t)) = (self.tabs.get(self.active), self.tabs.get(i)) else { return };
         if let Some(next) = self.panes.leave(a.id, t.id) {
             self.active = self.tabs.iter().position(|t| t.id == next).unwrap_or(0);
+        }
+    }
+
+    /// Reads the file of tab `i` again.
+    fn reload(&mut self, i: usize) {
+        let Some(t) = self.tabs.get_mut(i) else { return };
+        if self.engine.is_err() || t.reloading || matches!(t.state, DocState::Loading) {
+            return;
+        }
+        // its pages stay on screen until the new ones are there
+        t.reloading = matches!(t.state, DocState::Ready(_));
+        if !t.reloading {
+            t.state = DocState::Loading;
+        }
+        t.password = Password::default();
+        self.disk.file(t.id, t.path.clone());
+    }
+
+    /// Looks from time to time whether the files on screen have changed.
+    fn look_at_files(&mut self, ctx: &egui::Context) {
+        // minimized: nobody to tell
+        if self.engine.is_err() || ctx.input(|i| i.viewport().minimized == Some(true)) {
+            return;
+        }
+        let shown = [self.tabs.get(self.active).map(|t| t.id), self.panes.other];
+        let mut on_screen: Vec<&mut Tab> = self.tabs.iter_mut().filter(|t| shown.contains(&Some(t.id))).collect();
+        if on_screen.is_empty() {
+            return;
+        }
+        let every = if on_screen.iter().any(|t| t.watch.unsettled()) { LOOK_CLOSER } else { LOOK_AGAIN };
+        let since = self.looked.map_or(every, |t| t.elapsed());
+        if since < every {
+            ctx.request_repaint_after(every - since);
+            return;
+        }
+        self.looked = Some(Instant::now());
+        ctx.request_repaint_after(every);
+        for t in &mut on_screen {
+            if !t.watch.looking && !t.reloading && !matches!(t.state, DocState::Loading) {
+                t.watch.looking = true;
+                self.disk.look(t.id, t.path.clone(), t.watch.waiting_for());
+            }
         }
     }
 
@@ -656,10 +781,10 @@ impl RustyPdf {
     fn remember(&mut self, i: usize) {
         let Some(t) = self.tabs.get(i) else { return };
         // not shown yet: what was remembered still holds
-        if self.positions_file.is_none() || t.page_count() == 0 || t.zoom <= 0.0 || t.pending_anchor.is_some() {
+        if self.positions_file.is_none() || t.pending_anchor.is_some() {
             return;
         }
-        let (page, frac) = t.layout().anchor(t.scroll_y + layout::MARGIN);
+        let Some((page, frac)) = t.reload_at.or(t.place()) else { return };
         self.positions.put(&t.path, page, frac, t.rot, t.spread);
     }
 
@@ -681,12 +806,19 @@ impl RustyPdf {
                 let f = match found {
                     Ok(f) => f,
                     Err(e) => {
-                        t.state = DocState::Failed(e);
+                        // it cannot be read again: what is on screen stays
+                        if std::mem::take(&mut t.reloading) && t.page_count() > 0 {
+                            self.status = Some((e, Instant::now()));
+                        } else {
+                            t.state = DocState::Failed(e);
+                        }
                         return;
                     }
                 };
-                (t.file_size, t.real) = (Some(f.size), f.real);
+                t.watch.read(f.stamp);
+                (t.file_size, t.real) = (Some(f.stamp.size), f.real);
                 let path = t.path.clone();
+                let password = t.password.to_try.take();
                 // the same file by another way (another drive letter, a link): one tab is enough
                 if let Some((extra, first)) = twin(&self.tabs) {
                     let was_active = extra == self.active;
@@ -703,7 +835,12 @@ impl RustyPdf {
                     self.positions.touch(&path);
                 }
                 if let Ok(e) = &self.engine {
-                    e.send(Request::Open { doc, path, password: None });
+                    e.send(Request::Open { doc, path, bytes: f.bytes, password });
+                }
+            }
+            disk::Answer::Seen { doc, stamp, written } => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
+                    t.watch.saw(stamp, written, Instant::now());
                 }
             }
             disk::Answer::NoFolder => self.status = Some((tr("This folder no longer exists", "Ce dossier n'existe plus").into(), Instant::now())),
@@ -771,15 +908,22 @@ impl RustyPdf {
             match reply {
                 Reply::Opened { doc, pages, outline } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
-                        t.ready(pages);
-                        // a document with an outline shows it first
-                        t.folded = outline::first_folded(&outline);
-                        if !outline.is_empty() {
-                            t.side = Side::Outline;
+                        t.reloading = false;
+                        let again = std::mem::replace(&mut t.opened, true);
+                        if again {
+                            t.refreshed(pages, outline);
+                            self.status = Some((tr("PDF reloaded", "PDF rechargé").into(), Instant::now()));
+                        } else {
+                            t.ready(pages);
+                            // a document with an outline shows it first
+                            t.folded = outline::first_folded(&outline);
+                            if !outline.is_empty() {
+                                t.side = Side::Outline;
+                            }
+                            t.outline = outline;
                         }
-                        t.outline = outline;
-                        // a search asked before the document was open
-                        if t.find.open && !t.find.query.is_empty() {
+                        // a search asked before the document was open, or about the version before
+                        if (t.find.open || again) && !t.find.query.is_empty() {
                             t.find.round += 1;
                             engine.send(Request::Search { doc, query: t.find.query.clone(), round: t.find.round });
                         }
@@ -787,8 +931,7 @@ impl RustyPdf {
                 }
                 Reply::Locked { doc } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
-                        t.state = DocState::Locked;
-                        t.password.focus = true;
+                        t.locked();
                     }
                 }
                 Reply::Facing { doc, spread } => {
@@ -803,7 +946,12 @@ impl RustyPdf {
                 }
                 Reply::Failed { doc, error } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
-                        t.state = DocState::Failed(error);
+                        // the engine has kept the version on screen
+                        if std::mem::take(&mut t.reloading) && t.page_count() > 0 {
+                            self.status = Some((error, Instant::now()));
+                        } else {
+                            t.state = DocState::Failed(error);
+                        }
                     }
                 }
                 Reply::Rendered { doc, job, serial, picture } => {
@@ -830,7 +978,7 @@ impl RustyPdf {
                     if t.find.current.is_none()
                         && let Some(i) = t.find.hits.iter().position(|h| h.page >= t.find.from_page)
                     {
-                        t.show_hit(i);
+                        t.first_hit(i);
                     }
                 }
                 Reply::SearchDone { doc, round } => {
@@ -839,7 +987,7 @@ impl RustyPdf {
                     if t.find.current.is_none()
                         && let Some(i) = search::first_from(&t.find.hits, t.find.from_page)
                     {
-                        t.show_hit(i);
+                        t.first_hit(i);
                     }
                 }
                 Reply::Text { doc, page, text, links } => {
@@ -942,6 +1090,9 @@ impl RustyPdf {
         });
         if open {
             self.pick_files();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
+            self.reload(self.active);
         }
         if close && n > 0 {
             self.close(self.active);
@@ -1076,6 +1227,7 @@ impl RustyPdf {
         f.hits.clear();
         f.done = false;
         f.current = None;
+        f.still = false;
         f.from_page = t.current;
         if let Ok(e) = &self.engine {
             e.send(Request::Search { doc: t.id, query: f.query.clone(), round: f.round });
@@ -1124,7 +1276,7 @@ impl RustyPdf {
             && self.tabs.get(self.active).is_none_or(|t| matches!(t.state, DocState::Locked) || (t.wanted.is_empty() && t.zoom > 0.0))
             && self.tabs.iter().filter(|t| self.panes.other == Some(t.id)).all(|t| t.wanted.is_empty())
             && self.test_password.is_none();
-        let waited = self.started.elapsed();
+        let waited = self.started.elapsed().saturating_sub(self.wait);
         if (settled && waited > Duration::from_millis(800)) || waited > Duration::from_secs(10) {
             self.shot_asked = true;
             let done = self.shot_done.clone();
@@ -1175,7 +1327,7 @@ impl eframe::App for RustyPdf {
                         && t.pending_anchor.is_none()
                         && t.wanted.is_empty()
                 }));
-        if !ready || self.started.elapsed() < Duration::from_millis(800) {
+        if !ready || self.started.elapsed() < Duration::from_millis(800) + self.wait {
             ctx.request_repaint_after(Duration::from_millis(30));
             return;
         }
@@ -1280,6 +1432,7 @@ impl eframe::App for RustyPdf {
         while let Ok(a) = self.disk.rx.try_recv() {
             self.disk_answer(a);
         }
+        self.look_at_files(ctx);
         // the printer has not got every page: the window closes after the last one, or when
         // asked a second time
         if closing && !stay {
@@ -1432,6 +1585,7 @@ impl RustyPdf {
                 TabAction::Leave => self.panes.other = None,
                 TabAction::Close => to_close = Some(i),
                 TabAction::Folder => show_folder(&self.screenshot, &self.disk, &self.tabs[i].path),
+                TabAction::Reload => self.reload(i),
                 TabAction::CopyPath => ui.ctx().copy_text(self.tabs[i].path.display().to_string()),
                 TabAction::None => {}
             }
@@ -2021,12 +2175,27 @@ impl RustyPdf {
                 self.other_rect = Some(rect);
             }
         }
+        let split = inside != rect;
+        // the file has changed on disk: what to do is up to the reader
+        if let Some(t) = self.tabs.get_mut(i)
+            && t.watch.changed()
+            && !t.reloading
+            && !matches!(t.state, DocState::Loading)
+        {
+            let band = Rect::from_min_size(inside.min, vec2(inside.width(), NOTICE_H));
+            inside.min.y = band.bottom();
+            match changed_band(ui, band, if split { 0 } else { 8 }, t.id, pal) {
+                Some(true) => self.reload(i),
+                Some(false) => t.watch.ignore(),
+                None => {}
+            }
+        }
         // the same id whichever pane it is in: a document keeps its scroll position
         let id = Id::unique(("pane", self.tabs.get(i).map(|t| t.id)));
         let mut child = ui.new_child(egui::UiBuilder::new().scope_id(id).max_rect(inside));
         child.set_clip_rect(inside.intersect(ui.clip_rect()));
         self.document_ui(&mut child, i, pal);
-        let edge = if active && inside != rect { pal.accent } else { pal.border };
+        let edge = if active && split { pal.accent } else { pal.border };
         ui.painter().rect_stroke(rect, 8, Stroke::new(1.0, edge), StrokeKind::Inside);
     }
 
@@ -2059,9 +2228,9 @@ impl RustyPdf {
                 if let Some(password) = password_ui(ui, pal, tab) {
                     tab.password.sent = true;
                     tab.state = DocState::Loading;
-                    if let Ok(e) = &self.engine {
-                        e.send(Request::Open { doc: tab.id, path: tab.path.clone(), password: Some(password) });
-                    }
+                    // by the disk again: the file may have changed while the password was typed
+                    tab.password.to_try = Some(password);
+                    self.disk.file(tab.id, tab.path.clone());
                 }
                 return;
             }
@@ -2104,6 +2273,11 @@ impl RustyPdf {
                 trf!("Back at page {}, press Home for the beginning", "Reprise à la page {}, touche Début pour revenir au début", p + 1),
                 Instant::now(),
             ));
+        }
+        if let Some(at) = tab.reload_at.take() {
+            tab.jump = Some((tab.layout().anchor_to_y(at) - layout::MARGIN).max(0.0));
+            tab.current = at.0;
+            tab.thumb_follow = true;
         }
         let l = tab.layout();
 
@@ -2451,6 +2625,8 @@ enum TabAction {
     Close,
     Folder,
     CopyPath,
+    /// Read the file again.
+    Reload,
     /// Beside the active document, or not any more.
     Beside,
     /// This other document beside the active one.
@@ -2543,6 +2719,9 @@ fn tab_ui(ui: &mut Ui, rect: Rect, hit: Rect, tab: &Tab, look: TabLook, others: 
             }
         }
         ui.separator();
+        if menu_item(ui, pal, true, Icon::Reload, tr("Reload", "Recharger"), "F5") {
+            picked = TabAction::Reload;
+        }
         path_menu(ui, pal, &mut picked);
         ui.separator();
         if menu_item(ui, pal, true, Icon::Close, tr("Close", "Fermer"), "") {
@@ -2660,6 +2839,41 @@ fn text_toggle(ui: &mut Ui, rect: Rect, text: &str, on: bool, pal: &Palette, tip
             .line_segment([pos2(rect.center().x - 6.0, rect.bottom() - 2.0), pos2(rect.center().x + 6.0, rect.bottom() - 2.0)], Stroke::new(2.0, pal.accent));
     }
     r.on_hover_text(tip)
+}
+
+/// "This file has changed", over the pages. True: reload it, false: leave it as it is.
+fn changed_band(ui: &mut Ui, band: Rect, corner: u8, doc: DocId, pal: &Palette) -> Option<bool> {
+    // as round as the pane when it is at its top
+    let corners = egui::CornerRadius { nw: corner, ne: corner, sw: 0, se: 0 };
+    ui.painter().rect_filled(band, corners, pal.accent.gamma_multiply(0.16));
+    ui.painter().line_segment([band.left_bottom(), band.right_bottom()], Stroke::new(1.0, pal.divider));
+    let mut picked = None;
+    let mut right = band.right() - 10.0;
+    for (reload, text) in [(false, tr("Ignore", "Ignorer")), (true, tr("Reload", "Recharger"))] {
+        let color = if reload { pal.window } else { pal.text };
+        let galley = ui.painter().layout_no_wrap(text.into(), FontId::proportional(13.0), color);
+        let button = Rect::from_min_max(pos2(right - galley.size().x - 24.0, band.top() + 6.0), pos2(right, band.bottom() - 6.0));
+        right = button.left() - 6.0;
+        let r = ui.interact(button, Id::unique(("changed", doc, reload)), Sense::click());
+        let fill = match (reload, r.hovered()) {
+            (true, false) => pal.accent,
+            (true, true) => pal.accent.gamma_multiply(0.85),
+            (false, false) => pal.hover,
+            (false, true) => pal.pressed,
+        };
+        ui.painter().rect_filled(button, 6, fill);
+        ui.painter().galley(button.center() - galley.size() / 2.0, galley, color);
+        if r.clicked() {
+            picked = Some(reload);
+        }
+    }
+    let said = tr("This file has changed. Reload it?", "Ce fichier a changé. Le recharger ?");
+    let mut job = egui::text::LayoutJob::simple_singleline(said.into(), FontId::proportional(14.0), pal.text);
+    job.wrap =
+        egui::text::TextWrapping { max_width: (right - band.left() - 14.0).max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    ui.painter().galley(pos2(band.left() + 14.0, band.center().y - galley.size().y / 2.0), galley, pal.text);
+    picked
 }
 
 /// A protected document: its name, a field for the password. Returns what to try.
@@ -2894,6 +3108,62 @@ mod tests {
         t.ready(vec![[595.0, 842.0]; 3]);
         assert_eq!(t.jump, Some(0.0));
         assert_eq!(t.page_count(), 3);
+    }
+
+    /// Three pages, read down to the middle of the last one.
+    fn reading() -> Tab {
+        let mut t = Tab::new(1, PathBuf::from("x.pdf"));
+        t.ready(vec![[595.0, 842.0]; 3]);
+        t.zoom = 1.0;
+        t.current = 2;
+        let l = t.layout();
+        t.scroll_y = l.anchor_to_y((2, 0.5)) - layout::MARGIN;
+        t
+    }
+
+    #[test]
+    fn a_document_read_again_stays_where_it_was() {
+        let mut t = reading();
+        t.texts_asked.insert(2);
+        t.sel = Some(Selection { anchor: Pos { page: 2, index: 0 }, head: Pos { page: 2, index: 5 } });
+        t.refreshed(vec![[595.0, 842.0]; 5], Vec::new());
+        assert_eq!(t.page_count(), 5);
+        let (page, frac) = t.reload_at.unwrap();
+        assert!(page == 2 && (frac - 0.5).abs() < 0.01, "{page} {frac}");
+        assert_eq!(t.current, 2);
+        // nothing left of the version before
+        assert!(t.texts_asked.is_empty() && t.sel.is_none());
+    }
+
+    #[test]
+    fn a_document_now_shorter_shows_its_last_page() {
+        let mut t = reading();
+        t.refreshed(vec![[595.0, 842.0]; 2], Vec::new());
+        assert_eq!((t.reload_at, t.current), (Some((1, 0.0)), 1));
+    }
+
+    #[test]
+    fn a_protected_document_read_again_keeps_its_place_through_the_password() {
+        let mut t = reading();
+        t.reloading = true;
+        t.locked();
+        assert!(matches!(t.state, DocState::Locked) && !t.reloading);
+        t.refreshed(vec![[595.0, 842.0]; 3], Vec::new());
+        assert_eq!(t.reload_at.map(|a| a.0), Some(2));
+    }
+
+    #[test]
+    fn a_search_done_again_does_not_move_the_page() {
+        let mut t = reading();
+        t.refreshed(vec![[595.0, 842.0]; 3], Vec::new());
+        t.jump = None;
+        t.find.hits.push(Hit { page: 0, rects: vec![[0.0, 0.0, 0.1, 0.1]] });
+        t.first_hit(0);
+        assert_eq!((t.find.current, t.jump), (Some(0), None));
+        // a new search does
+        t.find.still = false;
+        t.first_hit(0);
+        assert!(t.jump.is_some());
     }
 
     #[test]

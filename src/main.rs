@@ -25,9 +25,11 @@ mod search;
 mod select;
 mod tabbar;
 mod theme;
+mod watch;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, Default, PartialEq)]
 struct Args {
@@ -67,6 +69,8 @@ struct Args {
     password: Option<String>,
     /// File of the reading positions, instead of the usual one (for tests).
     state: Option<PathBuf>,
+    /// Milliseconds to wait before the clicks and the screenshot (for tests).
+    wait: u64,
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Args {
@@ -102,6 +106,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Args {
                     <[f32; 2]>::try_from(v).ok()
                 })
             }
+            Some("--wait") => a.wait = it.next().and_then(|s| s.to_str()?.parse().ok()).unwrap_or(0),
             Some("--state") => a.state = it.next().map(PathBuf::from),
             Some("--password") => a.password = it.next().and_then(|s| s.into_string().ok()),
             Some("--down") => a.down = it.next().and_then(|s| s.to_str()?.parse().ok()).unwrap_or(0),
@@ -184,6 +189,7 @@ fn main() -> eframe::Result {
         beside: args.beside,
         then: args.then,
         down: args.down,
+        wait: Duration::from_millis(args.wait),
         password: args.password.filter(|_| unattended),
         // a test run keeps away from the real reading positions
         positions: if unattended { args.state } else { args.state.or_else(app::positions_file) },
@@ -230,7 +236,8 @@ mod tests {
 
     #[test]
     fn screenshot_takes_its_path() {
-        let a = parse_args(os(&["--screenshot", "out.png", "x.pdf"]));
+        let a = parse_args(os(&["--screenshot", "out.png", "--wait", "4000", "x.pdf"]));
+        assert_eq!((a.wait, a.files.len()), (4000, 1));
         assert_eq!(a.screenshot, Some(PathBuf::from("out.png")));
         assert_eq!(parse_args(os(&["--theme", "dark"])).theme.as_deref(), Some("dark"));
         assert_eq!(a.files, vec![PathBuf::from("x.pdf")]);
